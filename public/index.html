@@ -1,0 +1,410 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"
+    />
+    <title>LAN Chat SQLite Pro</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script
+      type="module"
+      src="https://cdn.jsdelivr.net/npm/emoji-picker-element@1/index.js"
+    ></script>
+    <style>
+      #side {
+        transition: transform 0.3s ease-in-out;
+      }
+      .side-open {
+        transform: translateX(0) !important;
+      }
+      #msgs::-webkit-scrollbar {
+        width: 4px;
+      }
+      #msgs::-webkit-scrollbar-thumb {
+        background: #cbd5e1;
+        border-radius: 10px;
+      }
+    </style>
+  </head>
+  <body class="bg-slate-100 h-screen flex flex-col overflow-hidden">
+    <div
+      id="login-overlay"
+      class="fixed inset-0 bg-slate-900 z-[100] flex items-center justify-center p-4"
+    >
+      <div class="bg-white p-8 rounded-2xl shadow-2xl w-full max-w-sm">
+        <h2 class="text-2xl font-bold mb-6 text-center text-slate-800">
+          系统登录
+        </h2>
+        <div class="space-y-4">
+          <input
+            type="text"
+            id="login-u"
+            placeholder="账号"
+            class="w-full px-4 py-3 rounded-lg bg-slate-100 outline-none"
+          />
+          <input
+            type="password"
+            id="login-p"
+            placeholder="密码"
+            class="w-full px-4 py-3 rounded-lg bg-slate-100 outline-none"
+          />
+          <div class="flex gap-2">
+            <button
+              onclick="auth('login')"
+              class="flex-1 bg-blue-600 text-white py-3 rounded-lg font-bold"
+            >
+              登录
+            </button>
+            <button
+              onclick="auth('register')"
+              class="flex-1 bg-slate-200 text-slate-700 py-3 rounded-lg font-bold"
+            >
+              注册
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <header
+      class="bg-blue-700 text-white p-4 shadow-md flex justify-between items-center z-50"
+    >
+      <div class="flex items-center gap-3">
+        <button class="md:hidden text-2xl" onclick="toggleSide()">☰</button>
+        <div>
+          <h1 class="font-bold text-lg leading-none">协作站</h1>
+          <p
+            id="target-title"
+            class="text-[10px] text-blue-200 mt-1 uppercase font-bold"
+          >
+            📢 所有人
+          </p>
+        </div>
+      </div>
+      <div class="flex flex-col items-end text-[10px]">
+        <span id="online-count">ONLINE: 0</span>
+        <button onclick="logout()" class="text-red-300 underline">登出</button>
+      </div>
+    </header>
+
+    <div class="flex flex-1 overflow-hidden relative">
+      <aside
+        id="side"
+        class="fixed md:relative inset-y-0 left-0 w-64 bg-white border-r z-40 transform -translate-x-full md:translate-x-0 flex flex-col"
+      >
+        <div class="p-4 bg-slate-50 border-b font-bold text-slate-600">
+          在线联系人
+        </div>
+        <ul id="user-list" class="flex-1 overflow-y-auto divide-y"></ul>
+      </aside>
+      <div
+        id="overlay"
+        class="hidden fixed inset-0 bg-black/30 z-30 md:hidden"
+        onclick="toggleSide()"
+      ></div>
+      <main class="flex-1 flex flex-col bg-slate-50">
+        <div id="msgs" class="flex-1 overflow-y-auto p-4 space-y-4"></div>
+        <div
+          id="emoji-container"
+          class="hidden absolute bottom-20 left-4 z-50 shadow-2xl rounded-lg border bg-white"
+        >
+          <emoji-picker class="light"></emoji-picker>
+        </div>
+        <footer class="p-3 bg-white border-t">
+          <form
+            class="flex items-center gap-2 max-w-5xl mx-auto"
+            onsubmit="event.preventDefault(); sendMsg();"
+          >
+            <button type="button" id="emoji-btn" class="p-2 text-2xl">
+              😊
+            </button>
+            <button type="button" id="img-btn" class="p-2 text-2xl">🖼️</button>
+            <input
+              id="msg-in"
+              autocomplete="off"
+              class="flex-1 bg-slate-100 rounded-full px-4 py-2 outline-none text-sm"
+              placeholder="消息..."
+            />
+            <button
+              type="submit"
+              class="bg-blue-600 text-white w-10 h-10 rounded-full flex items-center justify-center"
+            >
+              ➤
+            </button>
+          </form>
+        </footer>
+      </main>
+    </div>
+    <input type="file" id="f-in" class="hidden" accept="image/*" />
+
+    <script src="/socket.io/socket.io.js"></script>
+    <script type="module">
+      // --- 1. 变量定义置顶（解决 ReferenceError） ---
+      const socket = io();
+      let myId = localStorage.getItem("u_id");
+      let myName = localStorage.getItem("u_n");
+      let curTid = "all",
+        curUid = "all";
+      let unreadCounts = { all: 0 };
+      let onlineUsers = {};
+
+      // UI 元素引用
+      const msgBox = document.getElementById("msgs");
+      const side = document.getElementById("side");
+      const overlay = document.getElementById("overlay");
+      const msgIn = document.getElementById("msg-in");
+      const emojiBtn = document.getElementById("emoji-btn");
+      const emojiContainer = document.getElementById("emoji-container");
+      const imgBtn = document.getElementById("img-btn");
+      const fileIn = document.getElementById("f-in");
+
+      // --- 2. 核心功能函数 ---
+
+      // 渲染用户列表（带红点）
+      function renderUserList() {
+        const ul = document.getElementById("user-list");
+        const allUnread =
+          unreadCounts["all"] > 0
+            ? `<span class="bg-red-500 text-white text-[10px] px-1.5 py-0.5 rounded-full ml-auto">${unreadCounts["all"]}</span>`
+            : "";
+
+        ul.innerHTML = `<li onclick="sel('all','所有人','all')" class="p-4 cursor-pointer hover:bg-slate-50 flex items-center gap-3 ${
+          curUid === "all" ? "bg-blue-50 border-r-4 border-r-blue-600" : ""
+        }">📢 所有人 ${allUnread}</li>`;
+
+        for (let sid in onlineUsers) {
+          if (sid === socket.id) continue;
+          const u = onlineUsers[sid];
+          const uId = u.userId;
+          const unread =
+            unreadCounts[uId] > 0
+              ? `<span class="bg-red-500 text-white text-[10px] px-1.5 py-0.5 rounded-full ml-auto">${unreadCounts[uId]}</span>`
+              : "";
+          ul.innerHTML += `<li onclick="sel('${sid}','${
+            u.username
+          }','${uId}')" class="p-4 cursor-pointer hover:bg-slate-50 flex items-center gap-3 ${
+            curUid === uId ? "bg-blue-50 border-r-4 border-r-blue-600" : ""
+          }">👤 ${u.username} ${unread}</li>`;
+        }
+      }
+
+      // 切换窗口
+      window.sel = (sid, name, uid) => {
+        curTid = sid;
+        curUid = uid;
+        unreadCounts[uid] = 0; // 清除红点
+        renderUserList();
+        document.getElementById("target-title").innerText = name;
+        socket.emit("get history", {
+          chatType: uid === "all" ? "public" : "private",
+          targetUserId: uid,
+        });
+        if (window.innerWidth < 768) toggleSide();
+      };
+
+      // --- 3. Socket 监听（解决在线人数和名字 undefined） ---
+      socket.on("update count", (c) => {
+        document.getElementById("online-count").innerText = `ONLINE: ${c}`; //
+      });
+
+      socket.on("user list", (users) => {
+        onlineUsers = users;
+        renderUserList();
+      });
+
+      socket.on("history data", (history) => {
+        msgBox.innerHTML = "";
+        history.forEach((m) =>
+          render({
+            user: m.sender_name, // 修复字段映射：从数据库字段转为前端字段
+            fromUserId: m.sender_id, // 修复左右对齐
+            content: m.content,
+            msgType: m.msg_type,
+            time: m.time,
+          })
+        );
+      });
+
+      socket.on("receive message", (data) => {
+        const storageId = data.chatType === "public" ? "all" : data.fromUserId;
+        if (curUid === storageId) render(data);
+        else {
+          unreadCounts[storageId] = (unreadCounts[storageId] || 0) + 1;
+          renderUserList();
+        }
+      });
+
+      // --- 4. 交互绑定（解决 emojiBtn defined 报错） ---
+      if (emojiBtn) {
+        emojiBtn.onclick = (e) => {
+          e.stopPropagation();
+          emojiContainer.classList.toggle("hidden");
+        };
+      }
+
+      document
+        .querySelector("emoji-picker")
+        .addEventListener("emoji-click", (e) => {
+          msgIn.value += e.detail.unicode;
+          msgIn.focus();
+        });
+
+      document.addEventListener("click", (e) => {
+        if (
+          emojiContainer &&
+          !emojiContainer.contains(e.target) &&
+          e.target !== emojiBtn
+        ) {
+          emojiContainer.classList.add("hidden");
+        }
+      });
+
+      // 发送消息
+      window.sendMsg = () => {
+        const val = msgIn.value.trim();
+        if (!val) return;
+        const data = {
+          user: myName,
+          fromUserId: myId,
+          content: val,
+          time: new Date().toLocaleTimeString(),
+          chatType: curUid === "all" ? "public" : "private",
+          targetSocketId: curTid,
+          receiverId: curUid,
+          msgType: "text",
+        };
+        socket.emit("send message", data);
+        render(data);
+        msgIn.value = "";
+        emojiContainer.classList.add("hidden");
+      };
+
+      // 渲染消息气泡
+      function render(data) {
+        const isSelf = data.fromUserId === myId;
+        const div = document.createElement("div");
+        div.className = `flex ${
+          isSelf ? "justify-end" : "justify-start"
+        } mb-2 animate-in fade-in duration-300`;
+        let content =
+          data.msgType === "image"
+            ? `<img src="${data.content}" class="max-w-[200px] rounded-lg shadow-sm" onclick="window.open(this.src)">`
+            : `<p class="text-sm">${data.content}</p>`;
+        div.innerHTML = `
+            <div class="max-w-[80%] flex flex-col ${
+              isSelf ? "items-end" : "items-start"
+            }">
+                <span class="text-[10px] text-slate-400 mb-1 px-1">${
+                  data.user
+                } · ${data.time}</span>
+                <div class="px-4 py-2 rounded-2xl shadow-sm ${
+                  isSelf
+                    ? "bg-blue-600 text-white rounded-tr-none"
+                    : "bg-white text-slate-800 border rounded-tl-none"
+                }">
+                    ${content}
+                </div>
+            </div>`;
+        msgBox.appendChild(div);
+        msgBox.scrollTop = msgBox.scrollHeight;
+      }
+
+      // 登录成功后的初始化
+      if (myId) {
+        document.getElementById("login-overlay").classList.add("hidden");
+        socket.emit("user joined", { userId: myId, username: myName });
+        socket.emit("get history", { chatType: "public", targetUserId: "all" });
+      }
+
+      // 其他全局函数挂载
+      window.auth = async (type) => {
+        // 1. 获取输入框中的用户名和密码
+        // 这里的 ID 必须与 HTML 中的 <input id="login-u"> 一一对应
+        const username = document.getElementById("login-u").value;
+        const password = document.getElementById("login-p").value;
+
+        // 基础校验：防止发送空请求
+        if (!username || !password) {
+          alert("请输入用户名和密码");
+          return;
+        }
+
+        try {
+          // 2. 发起异步 POST 请求到后端 API
+          // type 可能是 'login' 或 'register'
+          const response = await fetch(`/api/${type}`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ username, password }),
+          });
+
+          const data = await response.json();
+
+          // 3. 处理响应结果
+          if (response.ok) {
+            if (type === "login") {
+              // 登录成功：将服务器返回的身份信息持久化存储到浏览器
+              localStorage.setItem("u_id", data.userId); // 存储永久用户ID
+              localStorage.setItem("u_n", data.username); // 存储用户名
+              localStorage.setItem("u_token", data.token); // 存储 JWT 令牌
+
+              // 刷新页面，此时脚本会读取 localStorage 并进入聊天界面
+              location.reload();
+            } else {
+              // 注册成功：提示用户去登录
+              alert("注册成功，请点击登录按钮进入系统");
+            }
+          } else {
+            // 后端返回错误（如：用户已存在、密码错误等）
+            alert(data.msg || "操作失败，请重试");
+          }
+        } catch (error) {
+          // 网络错误或后端未响应
+          console.error("认证请求出错:", error);
+          alert("无法连接到服务器，请检查后端程序是否启动");
+        }
+      };
+      window.logout = () => {
+        localStorage.clear();
+        location.reload();
+      };
+      window.toggleSide = () => {
+        side.classList.toggle("side-open");
+        overlay.classList.toggle("hidden");
+      };
+      imgBtn.onclick = () => fileIn.click();
+      fileIn.onchange = (e) => {
+        const file = e.target.files[0];
+        if (file && file.size < 20 * 1024 * 1024) {
+          // 限制 20MB
+          const reader = new FileReader();
+          reader.onload = () => {
+            const data = {
+              user: myName,
+              fromUserId: myId, //
+              content: reader.result, // Base64 内容
+              time: new Date().toLocaleTimeString(),
+              chatType: curUid === "all" ? "public" : "private",
+              targetSocketId: curTid,
+              receiverId: curUid,
+              msgType: "image", // 显式标记为图片
+            };
+
+            // 1. 发送给服务器
+            socket.emit("send message", data);
+            // 2. 本地立即渲染
+            render(data);
+          };
+          reader.readAsDataURL(file);
+        } else if (file) {
+          alert("图片超过 20MB，请重新选择");
+        }
+        fIn.value = ""; // 清空选择
+      };
+    </script>
+  </body>
+</html>
